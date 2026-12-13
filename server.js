@@ -10,6 +10,7 @@ const path = require("path");
 const crypto = require("crypto");
 const { execFile } = require("child_process");
 const { promisify } = require("util");
+const { integerSetting, createAdmission, createCacheBudget, isInternalAsset } = require("./lib/origin-guard");
 
 const execFileAsync = promisify(execFile);
 const app = express();
@@ -138,7 +139,7 @@ fs.mkdirSync(SUBTITLE_ROOT, { recursive: true });
 app.disable("x-powered-by");
 // Trust the local reverse proxy so API rate limits use the visitor IP
 // rather than grouping every proxied visitor under one address.
-app.set("trust proxy", "loopback");
+app.set("trust proxy", process.env.NEXORA_TRUST_LOOPBACK_PROXY === "0" ? false : "loopback");
 
 app.use((req, res, next) => {
   res.setHeader("X-Content-Type-Options", "nosniff");
@@ -154,6 +155,11 @@ app.use((req, res, next) => {
 // Small in-memory per-client API guard. Long media streams remain streamed;
 // generated-media routes get a tighter ceiling to protect CPU/FFmpeg capacity.
 const apiRequestBuckets = new Map();
+const originAdmission = createAdmission({
+  stream: integerSetting(process.env.NEXORA_MAX_STREAMS, 128, 1, 4096),
+  generated: integerSetting(process.env.NEXORA_MAX_GENERATED_REQUESTS, 256, 1, 4096),
+  other: integerSetting(process.env.NEXORA_MAX_API_REQUESTS, 128, 1, 4096)
+});
 let apiBucketCleanupCounter = 0;
 app.use("/api", (req, res, next) => {
   const now = Date.now();
@@ -163,12 +169,23 @@ app.use("/api", (req, res, next) => {
   const windowMs = 60_000;
   const key = `${address}:${expensive ? "generated" : "api"}`;
   let bucket = apiRequestBuckets.get(key);
+  if (!bucket && apiRequestBuckets.size >= 10000) {
+    for (const [bucketKey, value] of apiRequestBuckets) {
+      if (now - value.startedAt >= windowMs) apiRequestBuckets.delete(bucketKey);
+    }
+    if (apiRequestBuckets.size >= 10000) {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Retry-After", "60");
+      return res.status(503).json({ success: false, error: "Server busy. Please retry shortly." });
+    }
+  }
   if (!bucket || now - bucket.startedAt >= windowMs) {
     bucket = { startedAt: now, count: 0 };
     apiRequestBuckets.set(key, bucket);
   }
   bucket.count += 1;
   if (bucket.count > limit) {
+    res.setHeader("Cache-Control", "no-store");
     res.setHeader("Retry-After", String(Math.max(1, Math.ceil((windowMs - (now - bucket.startedAt)) / 1000))));
     return res.status(429).json({ success: false, error: "Too many requests. Please try again shortly." });
   }
@@ -177,20 +194,26 @@ app.use("/api", (req, res, next) => {
       if (now - value.startedAt > windowMs * 2) apiRequestBuckets.delete(bucketKey);
     }
   }
-  // A hard ceiling keeps this in-memory guard itself from becoming a memory
-  // pressure point when exposed to many one-off client addresses.
-  if (apiRequestBuckets.size > 10000) {
-    const excess = apiRequestBuckets.size - 9000;
-    let removed = 0;
-    for (const bucketKey of apiRequestBuckets.keys()) {
-      apiRequestBuckets.delete(bucketKey);
-      if (++removed >= excess) break;
-    }
+  const category = /^\/(?:stream|download)\/?$/i.test(req.path) ? "stream" : expensive ? "generated" : "other";
+  const release = originAdmission.acquire(category);
+  if (!release) {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Retry-After", "3");
+    return res.status(503).json({ success: false, error: "Server busy. Please retry shortly." });
   }
+  res.once("finish", release);
+  res.once("close", release);
   next();
 });
 
-app.use("/assets", express.static(path.join(PUBLIC_ROOT, "assets"), {
+// The browser uses verified API routes, not internal generated-cache URLs.
+app.use("/assets", (req, res, next) => {
+  if (isInternalAsset(req.path)) {
+    res.setHeader("Cache-Control", "no-store");
+    return res.status(404).end();
+  }
+  next();
+}, express.static(path.join(PUBLIC_ROOT, "assets"), {
   maxAge: "1d",
   fallthrough: true
 }));
@@ -335,14 +358,41 @@ async function verifyMedia(filePath) {
 const thumbnailJobs = new Map();
 const metadataJobs = new Map();
 const previewJobs = new Map();
+const cacheReaders = new Map();
+function holdCachePath(res, file) {
+  if (res.destroyed || res.writableEnded) return;
+  cacheReaders.set(file, (cacheReaders.get(file) || 0) + 1);
+  let released = false;
+  const release = () => {
+    if (released) return;
+    released = true;
+    const count = cacheReaders.get(file) || 0;
+    if (count <= 1) cacheReaders.delete(file);
+    else cacheReaders.set(file, count - 1);
+  };
+  res.once("finish", release);
+  res.once("close", release);
+}
+const GiB = 1024 ** 3;
+const cacheBudget = createCacheBudget({
+  roots: [THUMB_ROOT, PREVIEW_ROOT, SUBTITLE_ROOT],
+  maxBytes: integerSetting(process.env.NEXORA_CACHE_GIB, 20, 1, 1024) * GiB,
+  maxFiles: integerSetting(process.env.NEXORA_CACHE_MAX_FILES, 50000, 100, 1000000),
+  reserveBytes: integerSetting(process.env.NEXORA_CACHE_RESERVE_MIB, 1024, 128, 65536) * 1024 ** 2,
+  protectedPath: file => cacheReaders.has(file) || thumbnailJobs.has(file) ||
+    metadataJobs.has(file) || previewJobs.has(file) || subtitleJobs.has(file)
+});
+function generatedCacheControl() {
+  // These request URLs are mutable, so never mark them immutable.
+  return process.env.NEXORA_PUBLIC_GENERATED_CACHE === "1"
+    ? "public, max-age=300, s-maxage=300, must-revalidate"
+    : "private, max-age=300, must-revalidate";
+}
 
 const THUMBNAIL_ALGORITHM = "nexora-poster-1920px-v6";
 const PREVIEW_ALGORITHM = "nexora-muted-preview-h264-1080p-v6";
 
-const MAX_FFMPEG_JOBS = Math.max(
-  1,
-  Math.min(3, Number(process.env.NEXORA_FFMPEG_JOBS) || 2)
-);
+const MAX_FFMPEG_JOBS = integerSetting(process.env.NEXORA_FFMPEG_JOBS, 2, 1, 3);
 
 let activeFfmpegJobs = 0;
 const ffmpegWaiters = [];
@@ -350,10 +400,7 @@ const ffmpegWaiters = [];
 // FFprobe is a separate child-process workload. Bound it independently so
 // concurrent requests for many distinct files cannot spawn an unbounded number
 // of metadata probes while FFmpeg's encoder queue remains within its own cap.
-const MAX_FFPROBE_JOBS = Math.max(
-  1,
-  Math.min(4, Number(process.env.NEXORA_FFPROBE_JOBS) || 2)
-);
+const MAX_FFPROBE_JOBS = integerSetting(process.env.NEXORA_FFPROBE_JOBS, 2, 1, 4);
 const MAX_FFPROBE_WAITERS = 64;
 let activeFfprobeJobs = 0;
 const ffprobeWaiters = [];
@@ -557,6 +604,7 @@ async function getSceneMetadata(filePath, stats) {
         algorithm: THUMBNAIL_ALGORITHM
       };
 
+      await cacheBudget.prepare(metaPath);
       const temp = `${metaPath}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}`;
 
       try {
@@ -565,7 +613,7 @@ async function getSceneMetadata(filePath, stats) {
           JSON.stringify(metadata),
           "utf8"
         );
-        await fs.promises.rename(temp, metaPath);
+        await cacheBudget.publish(temp, metaPath);
         return metadata;
       } finally {
         await fs.promises.rm(temp, { force: true }).catch(() => {});
@@ -611,6 +659,7 @@ async function createThumbnail(filePath, output, metadata, width, streamIndex, a
   const aligned = Number.isFinite(alignedStart);
   const start = aligned ? alignedStart : metadata.timestamp;
   const sampleLength = Math.max(0.45, Math.min(2.4, Math.max(0.45, metadata.duration - start)));
+  await cacheBudget.prepare(output);
   const temp = `${output}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.jpg`;
   const scaleFilter = `scale=w='min(${width},iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos,setsar=1`;
   const outputFilter = aligned ? `${scaleFilter},format=yuvj420p` : `thumbnail=24,${scaleFilter},eq=contrast=1.04:saturation=1.08`;
@@ -643,7 +692,7 @@ async function createThumbnail(filePath, output, metadata, width, streamIndex, a
       const info = await fs.promises.stat(temp);
       if (!info.isFile() || info.size < 1200) throw new Error(`Poster extraction failed: ${primaryError.message}`);
     }
-    await fs.promises.rename(temp, output);
+    await cacheBudget.publish(temp, output);
   } finally {
     await fs.promises.rm(temp, { force: true }).catch(() => {});
   }
@@ -660,6 +709,7 @@ async function ensureThumbnail(filePath, stats, requestedWidth, options = {}) {
   const alignedStart = window ? window.start : null;
   const variant = window ? `discover-preview-start-${timeString(window.start)}-d${timeString(window.clipLength)}` : "representative";
   const output = thumbnailCachePath(filePath, stats, width, variant);
+  options.hold?.(output);
 
   try {
     const cached = await fs.promises.stat(output);
@@ -681,14 +731,17 @@ async function ensureThumbnail(filePath, stats, requestedWidth, options = {}) {
   return { output, metadata, width, cached: false, sourceStream, aligned, frameTimestamp: alignedStart ?? metadata.timestamp };
 }
 
-function sendGeneratedFile(res, filePath, contentType, cacheSeconds = 604800) {
-  res.setHeader("Cache-Control", `public, max-age=${cacheSeconds}, immutable`);
+function sendGeneratedFile(res, filePath, contentType) {
+  res.setHeader("Cache-Control", generatedCacheControl());
   res.setHeader("X-Content-Type-Options", "nosniff");
   res.type(contentType);
 
   res.sendFile(filePath, error => {
-    if (error && !res.headersSent) {
-      res.status(error.statusCode || 500).end();
+    if (error && !res.destroyed) {
+      if (!res.headersSent) {
+        res.setHeader("Cache-Control", "no-store");
+        res.status(error.statusCode || 500).end();
+      } else res.destroy(error);
     }
   });
 }
@@ -871,6 +924,7 @@ async function safelyResolveSidecar(videoPath, filename) {
 }
 
 async function convertSidecarToVtt(sidecar, output) {
+  await cacheBudget.prepare(output);
   const temp = `${output}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.vtt`;
   try {
     if (sidecar.extension === "srt") {
@@ -881,16 +935,17 @@ async function convertSidecarToVtt(sidecar, output) {
       const stat = await fs.promises.stat(temp);
       if (!stat.isFile() || stat.size <= 12) throw new Error("Subtitle conversion produced an empty WebVTT file.");
     }
-    await fs.promises.rename(temp, output);
+    await cacheBudget.publish(temp, output);
   } catch (error) {
     await fs.promises.rm(temp, { force: true }).catch(() => {});
     throw error;
   }
 }
 
-async function extractEmbeddedWebVtt(videoPath, stats, streamIndex) {
+async function extractEmbeddedWebVtt(videoPath, stats, streamIndex, hold) {
   const key = hashKey(`nexora-embedded-subtitle-v1:${videoPath}:${stats.size}:${stats.mtimeMs}:${streamIndex}`);
   const output = path.join(SUBTITLE_ROOT, `${key}.vtt`);
+  hold?.(output);
 
   try {
     const cached = await fs.promises.stat(output);
@@ -901,6 +956,7 @@ async function extractEmbeddedWebVtt(videoPath, stats, streamIndex) {
 
   if (!subtitleJobs.has(output)) {
     const job = withFfmpegSlot(async () => {
+      await cacheBudget.prepare(output);
       const temp = `${output}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.vtt`;
       try {
         await runTool("ffmpeg", [
@@ -914,7 +970,7 @@ async function extractEmbeddedWebVtt(videoPath, stats, streamIndex) {
         if (!stat.isFile() || stat.size <= 12) {
           throw new Error("FFmpeg produced an empty embedded subtitle track.");
         }
-        await fs.promises.rename(temp, output);
+        await cacheBudget.publish(temp, output);
       } catch (error) {
         await fs.promises.rm(temp, { force: true }).catch(() => {});
         throw error;
@@ -976,12 +1032,13 @@ app.get("/api/subtitle", async (req, res) => {
 
       if (sidecar.extension === "vtt") {
         res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-        res.setHeader("Cache-Control", "public, max-age=3600");
+        res.setHeader("Cache-Control", generatedCacheControl());
         return res.sendFile(sidecar.path);
       }
 
       const key = hashKey(`nexora-sidecar-${sidecar.extension}-v2:${sidecar.path}:${sidecar.stat.size}:${sidecar.stat.mtimeMs}`);
       output = path.join(SUBTITLE_ROOT, `${key}.vtt`);
+      holdCachePath(res, output);
       try {
         const cached = await fs.promises.stat(output);
         if (!cached.isFile() || cached.size <= 12) throw new Error("Invalid subtitle cache.");
@@ -999,13 +1056,13 @@ app.get("/api/subtitle", async (req, res) => {
       const tracks = await getEmbeddedSubtitleCandidates(filePath);
       const track = tracks.find(item => item.streamIndex === streamIndex);
       if (!track) return res.status(404).send("Embedded subtitle track not found or unsupported.");
-      output = await extractEmbeddedWebVtt(filePath, stats, streamIndex);
+      output = await extractEmbeddedWebVtt(filePath, stats, streamIndex, file => holdCachePath(res, file));
     } else {
       return res.status(400).send("Invalid subtitle identifier.");
     }
 
     res.setHeader("Content-Type", "text/vtt; charset=utf-8");
-    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.setHeader("Cache-Control", generatedCacheControl());
     res.setHeader("X-Content-Type-Options", "nosniff");
     return res.sendFile(output);
   } catch (error) {
@@ -1029,6 +1086,7 @@ app.get("/api/thumbnail", async (req, res) => {
     const previewAligned = String(req.query.frame || "") === "preview";
     const result = await ensureThumbnail(filePath, stats, req.query.w, {
       previewAligned,
+      hold: output => holdCachePath(res, output),
       duration: Number(req.query.duration) || 8
     });
     res.setHeader("X-Nexora-Thumbnail-Width-Bucket", String(result.width));
@@ -1054,6 +1112,7 @@ app.get("/api/thumbnail", async (req, res) => {
 /* -------------------- Source-aware 1080p short muted preview clips ---------------- */
 
 async function createPreviewClip(filePath, output, start, duration, sourceStream, maxHeight) {
+  await cacheBudget.prepare(output);
   const temp = `${output}.tmp-${process.pid}-${crypto.randomBytes(4).toString("hex")}.mp4`;
 
   try {
@@ -1094,7 +1153,7 @@ async function createPreviewClip(filePath, output, start, duration, sourceStream
       throw new Error(`Preview resolution verification failed: expected ${expectedDimensions.width}x${expectedDimensions.height}, received ${actualDimensions.width}x${actualDimensions.height}.`);
     }
 
-    await fs.promises.rename(temp, output);
+    await cacheBudget.publish(temp, output);
   } catch (error) {
     await fs.promises.rm(temp, { force: true }).catch(() => {});
     throw error;
@@ -1134,6 +1193,7 @@ app.get("/api/preview", async (req, res) => {
     );
 
     const output = path.join(PREVIEW_ROOT, `${cacheKey}.mp4`);
+    holdCachePath(res, output);
 
     // Coalesce the entire validation/rebuild sequence. A second request
     // must not delete a freshly published preview after a stale cache miss.
@@ -1168,7 +1228,7 @@ app.get("/api/preview", async (req, res) => {
     res.setHeader("X-Nexora-Preview-Max-Height", String(maxHeight));
     res.setHeader("X-Nexora-Preview-Start", timeString(start));
     res.setHeader("X-Nexora-Preview-Algorithm", PREVIEW_ALGORITHM);
-    return sendGeneratedFile(res, output, "video/mp4", 31536000);
+    return sendGeneratedFile(res, output, "video/mp4");
 
   } catch (error) {
     console.error("[NEXORA] Preview error:", error.stack || error.message);
@@ -1257,7 +1317,8 @@ app.get("/api/diagnostics", async (req, res) => {
       activeFfmpegJobs,
       maxFfmpegJobs: MAX_FFMPEG_JOBS,
       activeFfprobeJobs,
-      maxFfprobeJobs: MAX_FFPROBE_JOBS
+      maxFfprobeJobs: MAX_FFPROBE_JOBS,
+      activeRequests: originAdmission.snapshot()
     });
   } catch {
     res.status(500).json({ error: "Diagnostics failed." });
@@ -1379,7 +1440,7 @@ app.get("/api/download", async (req, res) => {
   }
 });
 
-app.listen(PORT, HOST, () => {
+const httpServer = app.listen(PORT, HOST, () => {
   console.log("\n========================================");
   console.log("          NEXORA MEDIA SERVER V1.1.0");
   console.log("========================================");
@@ -1387,3 +1448,9 @@ app.listen(PORT, HOST, () => {
   console.log(`Library: ${MEDIA_ROOT}`);
   console.log("Status: ONLINE | 1920px thumbnails: ENABLED | Verified 1080p-capable previews: ENABLED | Diagnostics: /api/diagnostics | Range streaming: ENABLED\n");
 });
+
+// Keep the origin finite. These limits are per process, not a distributed quota.
+httpServer.maxConnections = integerSetting(process.env.NEXORA_MAX_CONNECTIONS, 2048, 32, 65536);
+httpServer.headersTimeout = 15000;
+httpServer.requestTimeout = 30000;
+httpServer.keepAliveTimeout = 5000;

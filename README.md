@@ -81,3 +81,7 @@ See `GOD-MODE-AUDIT-REPORT.md` for findings, implemented changes, remaining risk
 ## Post-V1.1.0 audit and document glide maintenance
 
 See [AUDIT-GLIDE-MAINTENANCE.md](AUDIT-GLIDE-MAINTENANCE.md) for this revision's scope, fixes, and verification limits. This is a maintenance commit, not a new packaged release. Earlier release artifacts and test counts describe their original snapshots, not this commit.
+
+## Origin capacity and cache controls
+
+See [ORIGIN-SCALING-HARDENING.md](ORIGIN-SCALING-HARDENING.md) for new origin safeguards, configuration, limitations and scaling requirements. No million-user capacity is certified.
