@@ -67,8 +67,7 @@ test('FFmpeg work stays off a shell and is protected by bounded active and queue
 });
 
 test('NEXORA has no built-in sign-in, credentials, or HTTP authentication challenge', () => {
-  const baselineServer = fs.readFileSync(path.join(root, 'BASELINE-V1.0', 'server.js'), 'utf8');
-  for (const source of [server, baselineServer, html, script, style]) {
+  for (const source of [server, html, script, style]) {
     assert.doesNotMatch(source, /NEXORA_(?:AUTH_REQUIRED|USERNAME|PASSWORD)/);
     assert.doesNotMatch(source, /WWW-Authenticate|Authentication required|authFailureBuckets/);
   }
@@ -83,4 +82,12 @@ test('visible interface identity and feature code are retained', () => {
   assert.doesNotMatch(script, /const notify = toast/);
   assert.match(html, /style\.css\?v=1\.1\.0/);
   assert.match(html, /script\.js\?v=1\.1\.0/);
+});
+
+
+const originalBaseline = path.join(root, 'BASELINE-V1.0', 'server.js');
+test('historical V1.0 access model comparison', { skip: !fs.existsSync(originalBaseline) && 'Original archive baseline is not present in this Git checkout' }, () => {
+  const baselineServer = fs.readFileSync(originalBaseline, 'utf8');
+  assert.doesNotMatch(baselineServer, /NEXORA_(?:AUTH_REQUIRED|USERNAME|PASSWORD)/);
+  assert.doesNotMatch(baselineServer, /WWW-Authenticate|Authentication required|authFailureBuckets/);
 });

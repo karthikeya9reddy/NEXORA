@@ -108,7 +108,6 @@
     searchIndex: new Map(),
     lastProgressPersistAt: 0,
     sharedHandled: false,
-    saveTimer: null,
     controlsTimer: null,
     wasMinimized: false,
     settingsOpen: false,
@@ -122,7 +121,6 @@
     miniPointerFrame: 0,
     miniSeeking: false,
     miniPosition: safeRead("nexora-mini-position", null),
-    pageAnimationTimer: null
   };
 
   const video = byId("media");
@@ -223,10 +221,6 @@
     node.classList.add("show");
     clearTimeout(toast.timer);
     toast.timer = setTimeout(() => node.classList.remove("show"), 2800);
-  }
-
-  function folderParts(folder) {
-    return String(folder || "").replace(/\\/g, "/").split("/").filter(Boolean);
   }
 
   function partsOf(file) {
@@ -1281,6 +1275,91 @@
     return sortFiles(output);
   }
 
+  /* ---------- Native document glide ---------- */
+  // Wheel-only enhancement: touch, trackpad micro-deltas, keyboard, focus,
+  // nested scroll containers and player/dialog controls keep native behavior.
+  function glidePosition(current, target, elapsed) {
+    return current + (target - current) * (1 - Math.exp(-elapsed / 175));
+  }
+
+  function installDocumentGlide() {
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    let frame = 0, target = 0, position = 0, lastTime = 0, applied = 0;
+    const root = () => document.scrollingElement;
+    const limit = el => Math.max(0, el.scrollHeight - el.clientHeight);
+    const clamp = (value, max) => Math.max(0, Math.min(max, value));
+    const stop = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = 0;
+    };
+    const blocked = () => motion.matches || document.hidden ||
+      Boolean(document.fullscreenElement || document.webkitFullscreenElement) ||
+      ["player-layer", "search-layer", "share-dialog"].some(id => !byId(id)?.hidden) ||
+      document.body.classList.contains("nav-open");
+
+    function tick(now) {
+      const el = root();
+      if (!el || blocked() || Math.abs(el.scrollTop - applied) > 2) { stop(); return; }
+      const max = limit(el);
+      target = clamp(target, max);
+      position = clamp(position, max);
+      position = glidePosition(position, target, Math.max(0, Math.min(64, now - lastTime)));
+      lastTime = now;
+      const done = Math.abs(target - position) < 0.75;
+      if (done) position = target;
+      el.scrollTop = position;
+      applied = el.scrollTop;
+      frame = done ? 0 : requestAnimationFrame(tick);
+    }
+
+    window.addEventListener("wheel", event => {
+      const el = root();
+      if (!el || blocked() || event.defaultPrevented || !event.cancelable ||
+          event.ctrlKey || event.metaKey || event.shiftKey ||
+          Math.abs(event.deltaX) >= Math.abs(event.deltaY) ||
+          (event.deltaMode === 0 && Math.abs(event.deltaY) < 40)) {
+        stop(); return;
+      }
+      if (event.target instanceof Element) {
+        if (event.target.closest("input, textarea, select, [contenteditable], .media-row, #mini-player")) {
+          stop(); return;
+        }
+        for (let node = event.target; node && node !== el && node !== document.body; node = node.parentElement) {
+          if (node.scrollHeight > node.clientHeight + 1 &&
+              /^(auto|scroll|overlay)$/.test(getComputedStyle(node).overflowY)) {
+            stop(); return;
+          }
+        }
+      }
+      const max = limit(el);
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? el.clientHeight : 1;
+      const delta = event.deltaY * scale;
+      if (!Number.isFinite(delta) || !delta || !max) { stop(); return; }
+      if (frame && Math.abs(el.scrollTop - applied) > 2) stop();
+      const current = el.scrollTop;
+      if (!frame || Math.sign(target - current) !== Math.sign(delta)) target = current;
+      const next = clamp(target + delta, max);
+      if (!frame && Math.abs(next - current) < 1) return;
+      event.preventDefault();
+      target = next;
+      if (!frame) {
+        position = applied = current;
+        lastTime = performance.now();
+        frame = requestAnimationFrame(tick);
+      }
+    }, { passive: false });
+    for (const name of ["pointerdown", "touchstart", "keydown", "resize", "pagehide"]) {
+      window.addEventListener(name, stop, { passive: true });
+    }
+    document.addEventListener("visibilitychange", stop);
+    document.addEventListener("focusin", stop);
+    document.addEventListener("fullscreenchange", stop);
+    motion.addEventListener?.("change", stop);
+    return stop;
+  }
+
+  const stopDocumentGlide = installDocumentGlide();
+
   /* ---------- Card rendering ---------- */
 
   function cardMarkup(file, compact = false) {
@@ -1329,6 +1408,8 @@
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     if (row.__nexoraRailFrame) cancelAnimationFrame(row.__nexoraRailFrame);
     row.__nexoraRailFrame = 0;
+    row.classList.remove("is-programmatic-scroll");
+    shell.classList.remove("is-scrolling");
     if (reducedMotion) {
       row.scrollLeft = targetLeft;
       updateRowNavigation(shell);
@@ -1409,6 +1490,15 @@
 
       createButton("prev", "Scroll to previous titles", "m15 18-6-6 6-6");
       createButton("next", "Scroll to next titles", "m9 18 6-6-6-6");
+      const cancelRail = () => {
+        if (row.__nexoraRailFrame) cancelAnimationFrame(row.__nexoraRailFrame);
+        row.__nexoraRailFrame = 0;
+        row.classList.remove("is-programmatic-scroll");
+        shell.classList.remove("is-scrolling");
+      };
+      for (const eventName of ["wheel", "pointerdown", "touchstart", "keydown"]) {
+        row.addEventListener(eventName, cancelRail, { passive: true });
+      }
       let rowMeasureFrame = 0;
       row.addEventListener("scroll", () => {
         if (rowMeasureFrame) return;
@@ -1916,12 +2006,13 @@
       // Movies -> Anime -> Library and similar transitions do not interrupt
       // or restart the one global preview/ambience sequence.
     }
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    stopDocumentGlide();
+    window.scrollTo({ top: 0, behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "instant" : "smooth" });
     animatePageTransition();
   }
 
   document.addEventListener("click", event => {
-    const button = event.target.closest("[data-page]");
+    const button = event.target instanceof Element ? event.target.closest("a[data-page], button[data-page]") : null;
     if (!button) return;
     event.preventDefault();
     navigate(button.dataset.page);
@@ -2128,7 +2219,10 @@
     const controller = new AbortController();
     const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetch(url, { cache: "no-store", signal: controller.signal });
+      const response = await fetch(url, { cache: "no-store", signal: controller.signal });
+      // Keep the timeout active until the body is consumed, not just headers.
+      const data = response.ok ? await response.json() : null;
+      return { ok: response.ok, status: response.status, data };
     } finally {
       window.clearTimeout(timeout);
     }
@@ -2156,7 +2250,7 @@
         throw new Error("The NEXORA server is unreachable. Check the server terminal and retry.");
       }
       if (!health.ok) throw new Error(`NEXORA health check returned ${health.status}. Restart the server and retry.`);
-      const healthData = await health.json().catch(() => null);
+      const healthData = health.data;
       if (!healthData || healthData.success !== true || healthData.status !== "online") {
         throw new Error("NEXORA is running but did not report a healthy status. Restart the server and retry.");
       }
@@ -2169,7 +2263,7 @@
         throw new Error("The NEXORA library endpoint could not be reached. Check the server and retry.");
       }
       if (!response.ok) throw new Error(`Library request returned ${response.status}. Check the NEXORA server terminal and retry.`);
-      const data = await response.json();
+      const data = response.data;
       if (!data || !Array.isArray(data.files)) throw new Error("The NEXORA server returned an invalid library response. Restart the server and retry.");
 
       state.files = data.files.filter(file => file && typeof file.id === "string" && typeof file.path === "string");

@@ -158,7 +158,7 @@ let apiBucketCleanupCounter = 0;
 app.use("/api", (req, res, next) => {
   const now = Date.now();
   const address = String(req.ip || req.socket?.remoteAddress || "unknown").slice(0, 96);
-  const expensive = /^\/(?:thumbnail|preview|subtitle|subtitles|diagnostics)$/.test(req.path);
+  const expensive = /^\/(?:thumbnail|preview|subtitle|subtitles|diagnostics)\/?$/i.test(req.path);
   const limit = expensive ? 240 : 720;
   const windowMs = 60_000;
   const key = `${address}:${expensive ? "generated" : "api"}`;
@@ -986,7 +986,12 @@ app.get("/api/subtitle", async (req, res) => {
         const cached = await fs.promises.stat(output);
         if (!cached.isFile() || cached.size <= 12) throw new Error("Invalid subtitle cache.");
       } catch {
-        await convertSidecarToVtt(sidecar, output);
+        if (!subtitleJobs.has(output)) {
+          const job = withFfmpegSlot(() => convertSidecarToVtt(sidecar, output))
+            .finally(() => subtitleJobs.delete(output));
+          subtitleJobs.set(output, job);
+        }
+        await subtitleJobs.get(output);
       }
     } else if (id.startsWith("embedded:")) {
       const streamIndex = Number(id.slice("embedded:".length));
@@ -1130,27 +1135,26 @@ app.get("/api/preview", async (req, res) => {
 
     const output = path.join(PREVIEW_ROOT, `${cacheKey}.mp4`);
 
-    try {
-      const cached = await fs.promises.stat(output);
-      if (!cached.isFile() || cached.size < 4000) {
-        throw new Error("Preview cache entry is invalid.");
-      }
-      const cachedDimensions = await getVideoDimensions(output);
-      if (!dimensionsMatch(cachedDimensions, expectedDimensions)) {
-        throw new Error("Cached preview resolution is outdated; rebuilding it.");
-      }
-    } catch {
-      await fs.promises.rm(output, { force: true }).catch(() => {});
-      if (!previewJobs.has(output)) {
-        const job = withFfmpegSlot(() =>
-          createPreviewClip(filePath, output, start, clipLength, sourceStream, maxHeight)
-        ).finally(() => previewJobs.delete(output));
-
-        previewJobs.set(output, job);
-      }
-
-      await previewJobs.get(output);
+    // Coalesce the entire validation/rebuild sequence. A second request
+    // must not delete a freshly published preview after a stale cache miss.
+    if (!previewJobs.has(output)) {
+      const job = (async () => {
+        try {
+          const cached = await fs.promises.stat(output);
+          if (!cached.isFile() || cached.size < 4000) throw new Error("Invalid preview cache.");
+          const cachedDimensions = await getVideoDimensions(output);
+          if (!dimensionsMatch(cachedDimensions, expectedDimensions)) throw new Error("Outdated preview.");
+        } catch {
+          // createPreviewClip publishes atomically via a temporary file.
+          // Leave the old output intact until the new clip is ready.
+          await withFfmpegSlot(() =>
+            createPreviewClip(filePath, output, start, clipLength, sourceStream, maxHeight)
+          );
+        }
+      })().finally(() => previewJobs.delete(output));
+      previewJobs.set(output, job);
     }
+    await previewJobs.get(output);
 
     // Express sendFile/send supports HTTP Range responses. This is important
     // for browsers that probe or seek in the generated MP4 clip.
@@ -1271,6 +1275,7 @@ app.get("/api/stream", async (req, res) => {
     filePath = verified.canonicalPath;
     const { stats, extension } = verified;
     const size = stats.size;
+    if (res.destroyed) return;
 
     res.setHeader("Content-Type", MIME[extension] || "application/octet-stream");
     res.setHeader("Accept-Ranges", "bytes");
@@ -1336,6 +1341,7 @@ app.get("/api/download", async (req, res) => {
     const verified = await verifyMedia(filePath);
     filePath = verified.canonicalPath;
     const { stats, extension } = verified;
+    if (res.destroyed) return;
     const filename = path.basename(filePath);
     // ASCII fallback plus RFC 5987 UTF-8 filename protects spaces, Unicode,
     // plus signs and punctuation without putting user text directly in headers.

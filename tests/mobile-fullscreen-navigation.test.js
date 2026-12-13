@@ -8,7 +8,6 @@ const script = fs.readFileSync(path.join(root, 'script.js'), 'utf8');
 const style = fs.readFileSync(path.join(root, 'style.css'), 'utf8');
 const html = fs.readFileSync(path.join(root, 'index.html'), 'utf8');
 const server = fs.readFileSync(path.join(root, 'server.js'), 'utf8');
-const baselineServer = fs.readFileSync(path.join(root, 'BASELINE-V1.0.8', 'server.js'), 'utf8');
 
 function cssBlock(source, selector) {
   const escaped = selector.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -80,5 +79,12 @@ test('God Mode backend hardening preserves the established player and access mod
   assert.doesNotMatch(script, /NEXORA_(?:AUTH_REQUIRED|USERNAME|PASSWORD)/);
   assert.doesNotMatch(server, /WWW-Authenticate|Authentication required/);
   assert.doesNotMatch(server, /app\.(?:post|put|delete)\(/);
-  assert.ok(baselineServer.includes('app.get("/api/stream"'), 'preserved baseline includes the existing streaming contract');
+  assert.ok(server.includes('app.get("/api/stream"'), 'active server includes the existing streaming contract');
+});
+
+
+const originalBaseline = path.join(root, 'BASELINE-V1.0.8', 'server.js');
+test('historical V1.0.8 streaming contract comparison', { skip: !fs.existsSync(originalBaseline) && 'Original archive baseline is not present in this Git checkout' }, () => {
+  const baselineServer = fs.readFileSync(originalBaseline, 'utf8');
+  assert.ok(baselineServer.includes('app.get("/api/stream"'));
 });

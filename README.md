@@ -77,3 +77,7 @@ This environment could not complete `npm ci`: requests to `registry.npmjs.org` f
 The Chromium tests exercise the included synthetic navigation, fullscreen and 32-card scroll fixtures. They are not a physical Android test, a 120 Hz measurement or a full real-library UI performance trace. No real multi-user load test, Cloudflare Tunnel test, long-duration endurance test or production benchmark was performed.
 
 See `GOD-MODE-AUDIT-REPORT.md` for findings, implemented changes, remaining risks and required next verification steps. The scroll-test repeatability caveat is in `BROWSER-AUDIT/SCROLL-REPEATABILITY-NOTE.md`.
+
+## Post-V1.1.0 audit and document glide maintenance
+
+See [AUDIT-GLIDE-MAINTENANCE.md](AUDIT-GLIDE-MAINTENANCE.md) for this revision's scope, fixes, and verification limits. This is a maintenance commit, not a new packaged release. Earlier release artifacts and test counts describe their original snapshots, not this commit.
