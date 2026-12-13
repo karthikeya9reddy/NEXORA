@@ -161,6 +161,7 @@ const originAdmission = createAdmission({
   other: integerSetting(process.env.NEXORA_MAX_API_REQUESTS, 128, 1, 4096)
 });
 let apiBucketCleanupCounter = 0;
+let lastFullBucketSweep = 0;
 app.use("/api", (req, res, next) => {
   const now = Date.now();
   const address = String(req.ip || req.socket?.remoteAddress || "unknown").slice(0, 96);
@@ -170,8 +171,12 @@ app.use("/api", (req, res, next) => {
   const key = `${address}:${expensive ? "generated" : "api"}`;
   let bucket = apiRequestBuckets.get(key);
   if (!bucket && apiRequestBuckets.size >= 10000) {
-    for (const [bucketKey, value] of apiRequestBuckets) {
-      if (now - value.startedAt >= windowMs) apiRequestBuckets.delete(bucketKey);
+    // A full table must not trigger an O(n) sweep on every new address.
+    if (now - lastFullBucketSweep >= 1000) {
+      lastFullBucketSweep = now;
+      for (const [bucketKey, value] of apiRequestBuckets) {
+        if (now - value.startedAt >= windowMs) apiRequestBuckets.delete(bucketKey);
+      }
     }
     if (apiRequestBuckets.size >= 10000) {
       res.setHeader("Cache-Control", "no-store");

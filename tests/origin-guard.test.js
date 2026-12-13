@@ -38,11 +38,13 @@ test('cache quota removes only eligible generated files and refuses to evict lea
   await fs.writeFile(temp, Buffer.alloc(60));
   await fs.writeFile(personal, 'retain');
   let leased = true;
+  let clock = Date.now();
   const cache = createCacheBudget({ roots: [root], maxBytes: 100, maxFiles: 3,
-    reserveBytes: 0, graceMs: 0, protectedPath: p => leased && p === old });
+    reserveBytes: 0, graceMs: 0, now: () => clock, protectedPath: p => leased && p === old });
   await assert.rejects(cache.publish(temp, output), /at capacity/);
   assert.equal((await fs.stat(old)).size, 70);
   leased = false;
+  clock += 5001;
   await cache.publish(temp, output);
   await assert.rejects(fs.stat(old), { code: 'ENOENT' });
   assert.equal((await fs.stat(output)).size, 60);
