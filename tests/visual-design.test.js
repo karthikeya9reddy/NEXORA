@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 
 const root = path.resolve(__dirname, '..');
-const css = fs.readFileSync(path.join(root, 'style.css'), 'utf8');
+const css = fs.readFileSync(path.join(root, 'style.css'), 'utf8').replace(/\r\n/g, '\n');
 const designStart = css.indexOf('/* ======================================================================\n   Liquid Glass Cinema component refinement');
 const designEnd = css.indexOf('@media (max-width: 900px)', designStart);
 const designCss = css.slice(designStart, designEnd);
