@@ -1,0 +1,13 @@
+/node_modules/
+/Entertainment/
+/assets/thumbnails/
+/assets/previews/
+/assets/subtitles/
+__pycache__/
+*.py[cod]
+*.log
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
