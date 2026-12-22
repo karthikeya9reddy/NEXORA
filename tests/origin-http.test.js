@@ -61,6 +61,22 @@ test('real Express origin: library, range, HEAD, download and internal asset den
   assert.equal(range.status, 206);
   assert.equal(range.headers.get('content-range'), 'bytes 2-5/10');
   assert.equal(await range.text(), '2345');
+  for (const [requestRange, contentRange, body] of [
+    ['bytes=-3', 'bytes 7-9/10', '789'],
+    ['bytes=8-', 'bytes 8-9/10', '89'],
+    ['bytes=8-30', 'bytes 8-9/10', '89'],
+  ]) {
+    const partial = await fetch(url, { headers: { Range: requestRange } });
+    assert.equal(partial.status, 206, requestRange);
+    assert.equal(partial.headers.get('content-range'), contentRange, requestRange);
+    assert.equal(partial.headers.get('content-length'), String(body.length), requestRange);
+    assert.equal(await partial.text(), body, requestRange);
+  }
+  const partialHead = await fetch(url, { method: 'HEAD', headers: { Range: 'bytes=2-5' } });
+  assert.equal(partialHead.status, 206);
+  assert.equal(partialHead.headers.get('content-range'), 'bytes 2-5/10');
+  assert.equal(partialHead.headers.get('content-length'), '4');
+  assert.equal(await partialHead.text(), '');
   const head = await fetch(url, { method: 'HEAD' });
   assert.equal(head.headers.get('content-length'), '10');
   assert.equal(await head.text(), '');
